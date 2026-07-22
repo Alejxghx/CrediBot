@@ -117,6 +117,16 @@ def ask_purpose_message() -> str:
     return "¿Para qué necesitas el crédito? Por ejemplo: estudios, negocio, consumo o emergencia."
 
 
+def purpose_acknowledged_message(purpose: str, name: str | None = None) -> str:
+    """Reconoce el destino en un tono conversacional antes de pedir el monto."""
+    greeting = f"Claro, {name}. " if name else "Claro. "
+    return (
+        f"{greeting}Entiendo que quieres {purpose}. "
+        "Para poder orientarte mejor con la precalificación, "
+        "¿qué monto te gustaría solicitar?"
+    )
+
+
 def invalid_purpose_message() -> str:
     """Mensaje de error para destino de crédito inválido."""
     return (
@@ -127,7 +137,10 @@ def invalid_purpose_message() -> str:
 
 def ask_term_message() -> str:
     """Solicita el plazo en meses."""
-    return "¿En cuántos meses deseas pagar el crédito?"
+    return (
+        "¿En cuántos meses deseas pagar el crédito? "
+        "Puedes escribir, por ejemplo, '24 meses' o '2 años' (hasta 36 meses)."
+    )
 
 
 def ask_income_message() -> str:
@@ -147,12 +160,17 @@ def invalid_amount_message() -> str:
 
 def invalid_term_message() -> str:
     """Mensaje de error para plazo inválido."""
-    return "El plazo debe ser un número entre 3 y 36 meses. Inténtalo de nuevo."
+    return "El plazo debe estar entre 3 y 36 meses (hasta 3 años). Inténtalo de nuevo."
 
 
 def invalid_income_message() -> str:
     """Mensaje de error para ingreso inválido."""
     return "El ingreso debe ser un número mayor a 0. Inténtalo de nuevo."
+
+
+def contextual_retry_message(expected_input: str) -> str:
+    """Retoma texto libre sin tratarlo como un fallo de validación."""
+    return f"Entiendo lo que nos comentas. Para continuar, indícame {expected_input}."
 
 
 def invalid_menu_message() -> str:
@@ -229,9 +247,16 @@ def preapproved_message(data: dict) -> str:
 
 def observed_message(data: dict) -> str:
     """Mensaje de resultado observado (requiere revisión de asesor)."""
+    capacity_note = ""
+    if data.get("motivo") == "sin_capacidad_pago":
+        capacity_note = (
+            "Con el ingreso y las cuotas vigentes registradas no hay capacidad de pago "
+            "disponible para una oferta automática.\n"
+        )
     return (
         "Resultado: Observado.\n"
         f"{_result_details(data)}\n"
+        f"{capacity_note}"
         "Un asesor revisará tu caso y se comunicará contigo."
     )
 
@@ -266,6 +291,11 @@ def handoff_waiting_message() -> str:
     return (
         "Recibimos tu mensaje. Un asesor humano te responderá pronto por este mismo chat."
     )
+
+
+def handoff_closed_message() -> str:
+    """Confirma al cliente que el asesor cerró su caso."""
+    return "Tu caso se ha cerrado exitosamente. Gracias."
 
 
 def finished_message() -> str:

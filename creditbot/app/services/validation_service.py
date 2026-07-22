@@ -1,7 +1,52 @@
 """Funciones de validación de entrada del usuario."""
 import re
+import unicodedata
 
 from app.domain.cedula_validator import validate_cedula as _validate_cedula
+
+
+_NUMBER_WORDS = {
+    "cero": 0, "un": 1, "uno": 1, "una": 1, "dos": 2, "tres": 3,
+    "cuatro": 4, "cinco": 5, "seis": 6, "siete": 7, "ocho": 8, "nueve": 9,
+    "diez": 10, "once": 11, "doce": 12, "trece": 13, "catorce": 14,
+    "quince": 15, "dieciseis": 16, "diecisiete": 17, "dieciocho": 18,
+    "diecinueve": 19, "veinte": 20, "veintiuno": 21, "veintidos": 22,
+    "veintitres": 23, "veinticuatro": 24, "veinticinco": 25, "veintiseis": 26,
+    "veintisiete": 27, "veintiocho": 28, "veintinueve": 29, "treinta": 30,
+    "cuarenta": 40, "cincuenta": 50, "sesenta": 60, "setenta": 70,
+    "ochenta": 80, "noventa": 90, "cien": 100, "ciento": 100,
+    "doscientos": 200, "trescientos": 300, "cuatrocientos": 400,
+    "quinientos": 500, "seiscientos": 600, "setecientos": 700,
+    "ochocientos": 800, "novecientos": 900,
+}
+
+
+def parse_spanish_number(value: str) -> int:
+    """Extrae un número entero escrito en español, hasta miles."""
+    text = unicodedata.normalize("NFKD", value or "")
+    text = "".join(char for char in text if not unicodedata.combining(char)).lower()
+    tokens = re.findall(r"[a-z]+", text)
+    allowed_context = {
+        "y", "mil", "dolar", "dolares", "usd", "mes", "meses", "plazo", "plazos",
+        "ano", "anos", "opcion", "numero",
+    }
+    if not tokens or any(token not in _NUMBER_WORDS and token not in allowed_context for token in tokens):
+        raise ValueError("No se encontró un número escrito.")
+    total = current = 0
+    found = False
+    for token in tokens:
+        if token == "y":
+            continue
+        if token == "mil":
+            total += max(current, 1) * 1000
+            current = 0
+            found = True
+        elif token in _NUMBER_WORDS:
+            current += _NUMBER_WORDS[token]
+            found = True
+    if not found:
+        raise ValueError("No se encontró un número escrito.")
+    return total + current
 
 
 def validate_cedula(value: str) -> tuple[bool, str | None]:
@@ -25,20 +70,25 @@ def parse_numeric_value(value: str) -> float:
         integer_part, fractional_part = cleaned.rsplit(".", 1)
         if len(fractional_part) == 3 and integer_part.replace(".", "").isdigit():
             cleaned = cleaned.replace(".", "")
-    return float(cleaned)
+    try:
+        return float(cleaned)
+    except ValueError:
+        return float(parse_spanish_number(value))
 
 
 def parse_term_value(value: str) -> int:
-    """Extrae el plazo en meses desde texto como '12', '12 meses' o 'en 12 plazos'."""
+    """Extrae el plazo en meses, convirtiendo expresiones en años a meses."""
     cleaned = value.strip()
     try:
         return int(cleaned)
     except ValueError:
         pass
-    match = re.search(r"(\d{1,2})", cleaned)
-    if not match:
-        raise ValueError("No se encontró un plazo numérico.")
-    return int(match.group(1))
+    normalized = unicodedata.normalize("NFKD", cleaned)
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char)).lower()
+    is_year_term = bool(re.search(r"\bano(?:s)?\b", normalized))
+    match = re.search(r"\b(\d{1,3})\b", normalized)
+    term = int(match.group(1)) if match else parse_spanish_number(normalized)
+    return term * 12 if is_year_term else term
 
 
 def validate_name(value: str) -> tuple[bool, str | None]:
@@ -143,14 +193,14 @@ def validate_purpose(value: str) -> tuple[bool, str | None]:
 
 
 def validate_term(value: str) -> tuple[bool, str | None]:
-    """Valida que el plazo sea un entero entre 3 y 36 meses."""
+    """Valida un plazo de 3 a 36 meses, incluso si se expresa en años."""
     try:
         term = parse_term_value(value)
     except ValueError:
         return False, "El plazo debe ser un número entero."
 
     if term < 3 or term > 36:
-        return False, "El plazo debe estar entre 3 y 36 meses."
+        return False, "El plazo debe estar entre 3 y 36 meses (hasta 3 años)."
 
     return True, None
 

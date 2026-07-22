@@ -21,7 +21,7 @@ from app.core.constants import (
     START,
     VERIFY_IDENTITY,
 )
-from app.agent import openai_agent
+from app.agent import openai_agent, state_manager
 from app.domain import credit_rules
 from app.domain.cedula_validator import mask_cedula
 from app.repositories import (
@@ -139,18 +139,38 @@ def _request_handoff(
     return response
 
 
-def _append_handoff_transcript(case_id: str, case: dict[str, Any], text: str) -> None:
-    """Agrega un mensaje entrante al transcript del caso para el panel."""
+def _append_handoff_transcript(
+    case_id: str,
+    case: dict[str, Any],
+    text: str,
+    *,
+    direction: str = "inbound",
+    source: str | None = None,
+) -> list[dict[str, Any]]:
+    """Agrega un mensaje al transcript del caso y retorna el historial actualizado."""
     transcript = case.get("transcript") if isinstance(case.get("transcript"), list) else []
     transcript = list(transcript)
-    transcript.append(
-        {
-            "direction": "inbound",
-            "content": text,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
+    item: dict[str, Any] = {
+        "direction": direction,
+        "content": text,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if source:
+        item["source"] = source
+    transcript.append(item)
+    updated_transcript = transcript[-20:]
+    handoff_repository.update_handoff_case(case_id, transcript=updated_transcript)
+    return updated_transcript
+
+
+def _handoff_waiting_message_was_sent(case: dict[str, Any]) -> bool:
+    """Evita confirmar en cada mensaje que el caso ya está en la bandeja humana."""
+    transcript = case.get("transcript") if isinstance(case.get("transcript"), list) else []
+    return any(
+        item.get("source") == "credibot_handoff_waiting"
+        for item in transcript
+        if isinstance(item, dict)
     )
-    handoff_repository.update_handoff_case(case_id, transcript=transcript[-20:])
 
 
 def _process_open_handoff_message(
@@ -170,7 +190,7 @@ def _process_open_handoff_message(
     )
 
     if intent_service.is_restart_command(text):
-        handoff_service.close_handoff_case(str(open_handoff["id"]))
+        handoff_service.close_handoff_case(str(open_handoff["id"]), notify_client=False)
         conversation_repository.finish_conversation(conversation_id)
         _reset_validation_failures(conversation_id)
         new_conversation = conversation_repository.get_or_create_active_conversation(user_id)
@@ -182,8 +202,19 @@ def _process_open_handoff_message(
         message_repository.save_outbound_message(new_id, user_id, response)
         return response
 
-    _append_handoff_transcript(str(open_handoff["id"]), open_handoff, text)
+    transcript = _append_handoff_transcript(str(open_handoff["id"]), open_handoff, text)
+    if _handoff_waiting_message_was_sent(open_handoff):
+        conversation_repository.update_state(conversation_id, HANDOFF_REQUESTED)
+        return ""
+
     response = message_service.handoff_waiting_message()
+    _append_handoff_transcript(
+        str(open_handoff["id"]),
+        {**open_handoff, "transcript": transcript},
+        response,
+        direction="outbound",
+        source="credibot_handoff_waiting",
+    )
     conversation_repository.update_state(conversation_id, HANDOFF_REQUESTED)
     conversation_repository.update_last_message(conversation_id, response)
     message_repository.save_outbound_message(conversation_id, user_id, response)
@@ -226,6 +257,28 @@ def _handle_validation_failure(
     return None
 
 
+def _handle_invalid_input(
+    *,
+    conversation_id: str,
+    user_id: str,
+    state: str,
+    text: str,
+    invalid_response: str,
+) -> tuple[str | None, str]:
+    """Devuelve una respuesta de reintento o una derivación necesaria.
+
+    Una explicación en lenguaje natural no es un intento inválido: se conserva
+    el estado y se reinicia el contador, para no derivar prematuramente.
+    """
+    if state_manager.is_free_text_out_of_context(state, text):
+        _reset_validation_failures(conversation_id)
+        expected = state_manager.expected_input_for_state(state) or "el dato solicitado"
+        return None, message_service.contextual_retry_message(expected)
+
+    handoff_response = _handle_validation_failure(conversation_id, user_id, invalid_response)
+    return handoff_response, invalid_response
+
+
 def _verify_identity(cedula: str) -> dict[str, Any]:
     """Consulta el buró simulado y evalúa elegibilidad temprana (RF-02/03/04)."""
     profile = credit_profile_repository.get_profile_by_cedula(cedula)
@@ -264,7 +317,7 @@ def _continuation_prompt(state: str) -> str | None:
         VERIFY_IDENTITY: "espera la verificación o escribe 'asesor'.",
         ASK_PURPOSE: "indica el destino del crédito, por ejemplo estudios o negocio.",
         ASK_AMOUNT: "indica el monto que deseas solicitar.",
-        ASK_TERM: "indica el plazo en meses, entre 3 y 36.",
+        ASK_TERM: "indica el plazo entre 3 y 36 meses; también puedes escribirlo en años.",
         ASK_INCOME: "indica tu ingreso mensual aproximado.",
         CONFIRM_DATA: "responde 1 para confirmar o 2 para corregir.",
     }
@@ -275,6 +328,22 @@ def _policy_response_for_state(text: str, state: str) -> tuple[str, list[rag_ser
     """Responde dudas de políticas y conserva el flujo actual."""
     answer, chunks = rag_service.build_policy_answer(text)
     return message_service.policy_info_message(answer, _continuation_prompt(state)), chunks
+
+
+def restart_after_non_text(phone: str) -> str:
+    """Reinicia de forma explícita el menú después de un archivo adjunto."""
+    user = user_repository.get_or_create_user(phone)
+    user_id = str(user["id"])
+    active = conversation_repository.get_active_conversation(user_id)
+    if active:
+        conversation_repository.finish_conversation(str(active["id"]))
+    conversation = conversation_repository.get_or_create_active_conversation(user_id)
+    conversation_id = str(conversation["id"])
+    response = message_service.welcome_message()
+    conversation_repository.update_state(conversation_id, MENU)
+    conversation_repository.update_last_message(conversation_id, response)
+    message_repository.save_outbound_message(conversation_id, user_id, response)
+    return response
 
 
 def _build_ai_context(
@@ -396,8 +465,13 @@ def process_message(phone: str, text: str, raw_payload: dict[str, Any] | None = 
             next_state = MENU
         elif menu_option == "1":
             _reset_validation_failures(conversation_id)
-            credit_repository.create_draft_request(user_id, conversation_id)
-            response = message_service.ask_consent_message()
+            draft = credit_repository.create_draft_request(user_id, conversation_id)
+            purpose = intent_service.loan_purpose_from_text(text)
+            if purpose and draft:
+                credit_repository.update_purpose(draft["id"], purpose)
+                response = f"Entiendo que deseas un crédito para {purpose}.\n\n" + message_service.ask_consent_message()
+            else:
+                response = message_service.ask_consent_message()
             next_state = CONSENT
         elif menu_option == "2":
             _reset_validation_failures(conversation_id)
@@ -450,12 +524,15 @@ def process_message(phone: str, text: str, raw_payload: dict[str, Any] | None = 
     elif state == ASK_CEDULA:
         is_valid, reason = validation_service.validate_cedula(text)
         if not is_valid:
-            handoff_response = _handle_validation_failure(
-                conversation_id, user_id, message_service.invalid_cedula_message(reason)
+            handoff_response, response = _handle_invalid_input(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                state=ASK_CEDULA,
+                text=text,
+                invalid_response=message_service.invalid_cedula_message(reason),
             )
             if handoff_response:
                 return handoff_response
-            response = message_service.invalid_cedula_message(reason)
             next_state = ASK_CEDULA
         else:
             _reset_validation_failures(conversation_id)
@@ -493,38 +570,51 @@ def process_message(phone: str, text: str, raw_payload: dict[str, Any] | None = 
                         str(verification.get("categoria")),
                         verification.get("credit_score"),
                     )
-                    + "\n\n"
-                    + message_service.ask_purpose_message()
                 )
-                next_state = ASK_PURPOSE
+                saved_purpose = (request or {}).get("loan_purpose")
+                if saved_purpose:
+                    response += "\n\n" + message_service.purpose_acknowledged_message(str(saved_purpose), name)
+                    next_state = ASK_AMOUNT
+                else:
+                    response += "\n\n" + message_service.ask_purpose_message()
+                    next_state = ASK_PURPOSE
 
     elif state == ASK_PURPOSE:
         is_valid, _ = validation_service.validate_purpose(text)
         if not is_valid:
-            handoff_response = _handle_validation_failure(
-                conversation_id, user_id, message_service.invalid_purpose_message()
+            handoff_response, response = _handle_invalid_input(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                state=ASK_PURPOSE,
+                text=text,
+                invalid_response=message_service.invalid_purpose_message(),
             )
             if handoff_response:
                 return handoff_response
-            response = message_service.invalid_purpose_message()
             next_state = ASK_PURPOSE
         else:
             _reset_validation_failures(conversation_id)
+            purpose = intent_service.normalize_loan_purpose(text)
             request = credit_repository.get_draft_request(conversation_id)
             if request:
-                credit_repository.update_purpose(request["id"], text.strip())
-            response = message_service.ask_amount_message(user.get("full_name"))
+                credit_repository.update_purpose(request["id"], purpose)
+            response = message_service.purpose_acknowledged_message(
+                purpose, user.get("full_name")
+            )
             next_state = ASK_AMOUNT
 
     elif state == ASK_AMOUNT:
         is_valid, _ = validation_service.validate_amount(text)
         if not is_valid:
-            handoff_response = _handle_validation_failure(
-                conversation_id, user_id, message_service.invalid_amount_message()
+            handoff_response, response = _handle_invalid_input(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                state=ASK_AMOUNT,
+                text=text,
+                invalid_response=message_service.invalid_amount_message(),
             )
             if handoff_response:
                 return handoff_response
-            response = message_service.invalid_amount_message()
             next_state = ASK_AMOUNT
         else:
             _reset_validation_failures(conversation_id)
@@ -537,12 +627,15 @@ def process_message(phone: str, text: str, raw_payload: dict[str, Any] | None = 
     elif state == ASK_TERM:
         is_valid, _ = validation_service.validate_term(text)
         if not is_valid:
-            handoff_response = _handle_validation_failure(
-                conversation_id, user_id, message_service.invalid_term_message()
+            handoff_response, response = _handle_invalid_input(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                state=ASK_TERM,
+                text=text,
+                invalid_response=message_service.invalid_term_message(),
             )
             if handoff_response:
                 return handoff_response
-            response = message_service.invalid_term_message()
             next_state = ASK_TERM
         else:
             _reset_validation_failures(conversation_id)
@@ -555,12 +648,15 @@ def process_message(phone: str, text: str, raw_payload: dict[str, Any] | None = 
     elif state == ASK_INCOME:
         is_valid, _ = validation_service.validate_income(text)
         if not is_valid:
-            handoff_response = _handle_validation_failure(
-                conversation_id, user_id, message_service.invalid_income_message()
+            handoff_response, response = _handle_invalid_input(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                state=ASK_INCOME,
+                text=text,
+                invalid_response=message_service.invalid_income_message(),
             )
             if handoff_response:
                 return handoff_response
-            response = message_service.invalid_income_message()
             next_state = ASK_INCOME
         else:
             _reset_validation_failures(conversation_id)
@@ -657,17 +753,21 @@ def process_message(phone: str, text: str, raw_payload: dict[str, Any] | None = 
     if next_state not in {HANDOFF_REQUESTED, FINISHED, NOT_ELIGIBLE}:
         response = message_service.with_handoff_hint(response)
 
-    response = openai_agent.render_reply(
-        base_reply=response,
-        state=next_state,
-        user_message=text,
-        context=_build_ai_context(
-            conversation_id=conversation_id,
-            state_before=state,
-            state_after=next_state,
-            rag_chunks=rag_chunks,
-        ),
-    )
+    # OpenAI suaviza la respuesta al reconocer el destino; la respuesta base
+    # garantiza el mismo tono y el siguiente paso si el servicio no responde.
+    should_personalize_purpose = state == ASK_PURPOSE and next_state == ASK_AMOUNT
+    if next_state == state or should_personalize_purpose:
+        response = openai_agent.render_reply(
+            base_reply=response,
+            state=next_state,
+            user_message=text,
+            context=_build_ai_context(
+                conversation_id=conversation_id,
+                state_before=state,
+                state_after=next_state,
+                rag_chunks=rag_chunks,
+            ),
+        )
     conversation_repository.update_last_message(conversation_id, response)
     message_repository.save_outbound_message(conversation_id, user_id, response)
     return response

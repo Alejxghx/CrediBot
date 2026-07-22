@@ -7,7 +7,7 @@ pydantic-settings
 supabase
 httpx
 openai
-twilio
+agno>=2.0,<3
 redis
 streamlit
 pandas

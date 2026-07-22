@@ -1,5 +1,6 @@
 """Bandeja de atención humana para casos derivados."""
 from html import escape
+import re
 from typing import Any
 
 import pandas as pd
@@ -83,6 +84,22 @@ def _message_html(item: dict[str, Any]) -> str:
       </div>
     </div>
     """
+
+
+def _visible_message_content(item: dict[str, Any]) -> str:
+    """Muestra contenido legible incluso si un registro antiguo guardó HTML."""
+    content = str(item.get("content") or "").strip()
+    if "cb-message-row" not in content:
+        return content
+
+    match = re.search(
+        r'<div>(.*?)</div>\s*<div class="cb-message-time">',
+        content,
+        flags=re.DOTALL,
+    )
+    if match:
+        return re.sub(r"<[^>]+>", "", match.group(1)).strip()
+    return re.sub(r"<[^>]+>", " ", content).replace("  ", " ").strip()
 
 
 def _case_context(selected_case: pd.Series) -> dict[str, str]:
@@ -174,15 +191,14 @@ def _render_chat_messages(selected_case: pd.Series) -> None:
         )
         return
 
-    messages_html = "\n".join(_message_html(item) for item in messages)
-    st.markdown(
-        f"""
-        <div class="cb-chat-window">
-          {messages_html}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    # Los componentes nativos evitan que Streamlit muestre etiquetas HTML como
+    # texto, incluso dentro de la actualización automática del panel.
+    for item in messages:
+        outbound = item.get("direction") == "outbound"
+        with st.chat_message("assistant" if outbound else "user"):
+            st.caption(_message_author(item))
+            st.write(_visible_message_content(item))
+            st.caption(_format_datetime(item.get("created_at")))
 
 
 def _render_reply_form(selected_case: pd.Series) -> None:
@@ -193,6 +209,10 @@ def _render_reply_form(selected_case: pd.Series) -> None:
         return
 
     st.markdown('<div class="cb-chat-compose">', unsafe_allow_html=True)
+    st.caption(
+        "WhatsApp permite mensajes libres durante las 24 horas posteriores al "
+        "último mensaje del cliente. Después se requiere una plantilla aprobada."
+    )
     with st.form(f"human_reply_form_{context['case_id']}", clear_on_submit=True):
         reply = st.text_area(
             "Mensaje al cliente",
@@ -213,9 +233,25 @@ def _render_reply_form(selected_case: pd.Series) -> None:
                 content=reply,
             )
         except DashboardConfigError as exc:
-            st.warning(str(exc))
+            detail = str(exc)
+            if "Caso de derivación no encontrado" in detail:
+                st.warning(
+                    "El backend no encuentra este caso. El dashboard y el backend "
+                    "deben usar exactamente el mismo SUPABASE_URL y la misma "
+                    "SUPABASE_SERVICE_ROLE_KEY. Verifica esas variables en ambos servicios."
+                )
+            else:
+                st.warning(detail)
         except Exception as exc:
-            st.error(f"No se pudo enviar la respuesta: {exc}")
+            detail = str(exc)
+            if "outside the 24-hour window" in detail:
+                st.warning(
+                    "No se envió el mensaje porque la ventana de WhatsApp de 24 horas "
+                    "ya cerró. Pide al cliente que escriba nuevamente o usa una plantilla "
+                    "aprobada en Kapso para reabrir la conversación."
+                )
+            else:
+                st.error(f"No se pudo enviar la respuesta: {exc}")
         else:
             st.success("Respuesta enviada por WhatsApp.")
             obtener_contadores_navegacion.clear()
@@ -236,23 +272,18 @@ def _render_detail_item(label: str, value: str) -> None:
 
 
 def _render_config_status() -> None:
-    """Muestra si Twilio/Supabase están listos para responder."""
+    """Muestra si el backend Kapso y Supabase están listos para responder."""
     config = obtener_estado_configuracion()
     if config["can_reply"]:
-        mode = "Twilio directo" if config["reply_mode"] == "twilio_direct" else "Backend API"
-        st.success(f"Listo para responder por WhatsApp ({mode}).")
+        st.success("Listo para responder por WhatsApp mediante Kapso.")
         return
 
     missing: list[str] = []
     if not config["supabase"]:
         missing.append("Supabase (SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY)")
-    if not config["twilio"]:
-        missing.append(
-            "Twilio en el panel (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_WHATSAPP_FROM)"
-        )
     if not config["backend_api"]:
         missing.append(
-            "o backend con Twilio (BACKEND_API_URL + ADMIN_DASHBOARD_PASSWORD en Render)"
+            "backend con Kapso (BACKEND_API_URL + ADMIN_DASHBOARD_PASSWORD)"
         )
     st.warning(
         "Aún no puedes enviar WhatsApp desde el panel. Configura: "

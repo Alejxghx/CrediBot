@@ -50,7 +50,7 @@ def reply_handoff_case(
     body: HandoffReplyRequest,
     _: None = Depends(require_admin_password),
 ):
-    """Envía una respuesta humana por WhatsApp (Meta/Twilio según proveedor)."""
+    """Envía una respuesta humana por WhatsApp mediante Kapso."""
     try:
         result = reply_as_advisor(case_id, body.message)
     except ValueError as exc:
@@ -75,6 +75,8 @@ def close_handoff(
         case = close_handoff_case(case_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"status": "ok", "case": case}
 
 

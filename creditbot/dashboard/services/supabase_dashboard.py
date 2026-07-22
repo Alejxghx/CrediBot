@@ -1,4 +1,4 @@
-"""Servicio de conexión a Supabase y envío WhatsApp (Twilio) para el dashboard."""
+"""Servicio de conexión a Supabase y gestión de respuestas desde el dashboard."""
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -52,19 +52,13 @@ def obtener_estado_configuracion() -> dict[str, Any]:
     supabase_ok = bool(
         _get_env_value("SUPABASE_URL") and _get_env_value("SUPABASE_SERVICE_ROLE_KEY")
     )
-    twilio_ok = bool(
-        _get_env_value("TWILIO_ACCOUNT_SID")
-        and _get_env_value("TWILIO_AUTH_TOKEN")
-        and _get_env_value("TWILIO_WHATSAPP_FROM")
-    )
     backend_url = _backend_api_url()
     backend_ok = bool(backend_url and _admin_password())
     return {
         "supabase": supabase_ok,
-        "twilio": twilio_ok,
         "backend_api": backend_ok,
-        "can_reply": supabase_ok and (twilio_ok or backend_ok),
-        "reply_mode": "twilio_direct" if twilio_ok else ("backend_api" if backend_ok else "none"),
+        "can_reply": supabase_ok and backend_ok,
+        "reply_mode": "backend_api" if backend_ok else "none",
         "backend_url": backend_url,
     }
 
@@ -124,56 +118,6 @@ def simular_mensaje(phone: str, message: str) -> str:
         ) from exc
 
     return str(response.json().get("reply") or "Sin respuesta del bot.")
-
-
-def _format_twilio_whatsapp_number(phone: str) -> str:
-    """Formatea un número al formato requerido por Twilio WhatsApp."""
-    cleaned = phone.replace("whatsapp:", "").replace("+", "").strip()
-    return f"whatsapp:+{cleaned}"
-
-
-def _send_twilio_whatsapp_message(to_phone: str, message: str) -> dict[str, Any]:
-    """Envía WhatsApp desde el panel usando credenciales Twilio."""
-    account_sid = _get_env_value("TWILIO_ACCOUNT_SID")
-    auth_token = _get_env_value("TWILIO_AUTH_TOKEN")
-    whatsapp_from = _get_env_value("TWILIO_WHATSAPP_FROM")
-
-    missing = [
-        name
-        for name, ok in (
-            ("TWILIO_ACCOUNT_SID", bool(account_sid)),
-            ("TWILIO_AUTH_TOKEN", bool(auth_token)),
-            ("TWILIO_WHATSAPP_FROM", bool(whatsapp_from)),
-        )
-        if not ok
-    ]
-    if missing:
-        raise DashboardConfigError(
-            "Faltan credenciales Twilio en el panel: "
-            + ", ".join(missing)
-            + ". Agrégalas en .env, Streamlit Secrets o Render (servicio dashboard)."
-        )
-
-    response = httpx.post(
-        f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json",
-        data={
-            "From": whatsapp_from,
-            "To": _format_twilio_whatsapp_number(to_phone),
-            "Body": message,
-        },
-        auth=(account_sid, auth_token),
-        timeout=30.0,
-    )
-    try:
-        response.raise_for_status()
-    except httpx.HTTPStatusError as exc:
-        raise DashboardConfigError(
-            f"Twilio rechazó el envío ({exc.response.status_code}): {exc.response.text}"
-        ) from exc
-    except httpx.RequestError as exc:
-        raise DashboardConfigError(f"No se pudo conectar con Twilio: {exc}") from exc
-
-    return response.json()
 
 
 def _call_backend(method: str, path: str, json_body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -313,6 +257,31 @@ def obtener_casos_derivados() -> list[dict[str, Any]]:
     return response.data or []
 
 
+def obtener_conversaciones(limit: int = 500) -> list[dict[str, Any]]:
+    """Obtiene conversaciones activas y finalizadas para seguimiento."""
+    response = (
+        get_supabase_client()
+        .table("conversations")
+        .select("*")
+        .order("updated_at", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    return response.data or []
+
+
+def obtener_casos_de_conversaciones() -> list[dict[str, Any]]:
+    """Obtiene casos, incluidos los cerrados, para explicar una derivación."""
+    response = (
+        get_supabase_client()
+        .table("handoff_cases")
+        .select("*")
+        .order("created_at", desc=True)
+        .execute()
+    )
+    return response.data or []
+
+
 def obtener_auditoria_ia() -> list[dict[str, Any]]:
     """Obtiene las invocaciones auditadas de herramientas del agente."""
     response = (
@@ -347,7 +316,7 @@ def enviar_respuesta_humana(
     phone: str,
     content: str,
 ) -> dict[str, Any]:
-    """Envía respuesta humana por Twilio (preferido) o backend como respaldo."""
+    """Envía respuesta humana mediante el backend configurado con Kapso."""
     message = content.strip()
     if not message:
         raise DashboardConfigError("Escribe un mensaje antes de enviar.")
@@ -357,23 +326,8 @@ def enviar_respuesta_humana(
     config = obtener_estado_configuracion()
     if not config["can_reply"]:
         raise DashboardConfigError(
-            "No hay canal de envío configurado. Agrega TWILIO_ACCOUNT_SID, "
-            "TWILIO_AUTH_TOKEN y TWILIO_WHATSAPP_FROM en el panel (o BACKEND_API_URL "
-            "+ ADMIN_DASHBOARD_PASSWORD en el backend con Twilio en Render)."
-        )
-
-    if config["twilio"]:
-        twilio_response = _send_twilio_whatsapp_message(phone, message)
-        return _persist_human_reply(
-            case_id=case_id,
-            conversation_id=conversation_id,
-            user_id=user_id,
-            content=message,
-            provider_payload={
-                "twilio_sid": twilio_response.get("sid"),
-                "twilio_status": twilio_response.get("status"),
-            },
-            channel="twilio_direct",
+            "No hay canal de envío configurado. Agrega BACKEND_API_URL y "
+            "ADMIN_DASHBOARD_PASSWORD del backend con Kapso."
         )
 
     result = _call_backend(
